@@ -1,0 +1,52 @@
+// update-all.mjs — ORCHESTRATOR for the cloud cron. Runs the full refresh pipeline in order,
+// STOPS on any failure (so broken data never reaches Supabase). Shells out to each script via node.
+//
+// PIPELINE (cloud, Supabase-as-state):
+//   0. rebuild-jobs-json.mjs  - reconstruct jobs.json FROM Supabase (cloud is stateless)
+//   1. fetch-new.mjs          - incremental new-job discovery
+//   2. refresh-stale.mjs      - rotating expiry re-check (1/7 of active jobs)
+//   3. classify.mjs           - classify titles -> families
+//   4. pm-reclassify.mjs      - JD-based PM reclassification (MUST run after classify)
+//   5. migrate.mjs            - push to Supabase
+//   6. compute-benchmarks.mjs - recompute benchmark table
+//
+// Any step exiting non-zero aborts the whole run.
+
+import { spawnSync } from "node:child_process";
+
+const STEPS = [
+  { name: "Rebuild jobs.json from Supabase", script: "rebuild-jobs-json.mjs" },
+  { name: "Fetch new jobs",                  script: "fetch-new.mjs" },
+  { name: "Refresh stale (expiry)",          script: "refresh-stale.mjs" },
+  { name: "Classify",                        script: "classify.mjs" },
+  { name: "PM reclassify",                   script: "pm-reclassify.mjs" },
+  { name: "Migrate to Supabase",             script: "migrate.mjs" },
+  { name: "Compute benchmarks",              script: "compute-benchmarks.mjs" },
+];
+
+const t0 = Date.now();
+const stamp = () => new Date().toISOString();
+console.log(`\n===== PIPELINE START ${stamp()} =====\n`);
+
+for (let i = 0; i < STEPS.length; i++) {
+  const { name, script } = STEPS[i];
+  const stepStart = Date.now();
+  console.log(`\n----- [${i+1}/${STEPS.length}] ${name} (${script}) -----`);
+
+  const result = spawnSync("node", [script], { stdio: "inherit" });
+
+  if (result.error) {
+    console.error(`\n*** ABORT: failed to launch ${script}: ${result.error.message}`);
+    process.exit(1);
+  }
+  if (result.status !== 0) {
+    console.error(`\n*** ABORT at step ${i+1} (${name}): ${script} exited with code ${result.status}.`);
+    console.error(`*** Pipeline stopped. Data NOT fully updated.`);
+    process.exit(result.status || 1);
+  }
+  const mins = ((Date.now() - stepStart) / 60000).toFixed(1);
+  console.log(`----- [${i+1}/${STEPS.length}] ${name}: done in ${mins} min -----`);
+}
+
+const totalMin = ((Date.now() - t0) / 60000).toFixed(1);
+console.log(`\n===== PIPELINE COMPLETE ${stamp()} (total ${totalMin} min) =====`);

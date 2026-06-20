@@ -1,0 +1,15 @@
+*
+!.gitignore
+!package.json
+!package-lock.json
+!rebuild-jobs-json.mjs
+!fetch-new.mjs
+!refresh-stale.mjs
+!classify.mjs
+!pm-reclassify.mjs
+!migrate.mjs
+!compute-benchmarks.mjs
+!update-all.mjs
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
