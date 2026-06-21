@@ -6,7 +6,10 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 
 const FILE = "jobs.json";
-const FRACTION = 1/7;            // re-check this share of active jobs per run
+const MAX_PER_RUN = 14000;      // FIXED cap: re-check at most this many oldest-checked active jobs per run.
+                                // Keeps runtime ~constant (~95 min) regardless of DB growth, so we never
+                                // hit the cloud 360-min limit. As the active set grows past 8000, rotation
+                                // simply slows (each job re-checked less often) - graceful, not a cliff.
 const DETAIL_DELAY_MS = 600;
 const MAX_RATELIMIT_WAITS = 8;
 
@@ -76,9 +79,9 @@ async function main(){
     const tb = b.recrawled_at || b.fetched_at || "";
     return ta.localeCompare(tb);   // oldest timestamp first
   });
-  const batchSize = Math.ceil(active.length * FRACTION);
+  const batchSize = Math.min(active.length, MAX_PER_RUN);   // FIXED cap (or all active if fewer)
   const batch = active.slice(0, batchSize);
-  console.log(`[${timeNow()}] Active jobs: ${active.length}. Re-checking oldest ${batch.length} (~1/${Math.round(1/FRACTION)}).`);
+  console.log(`[${timeNow()}] Active jobs: ${active.length}. Re-checking oldest ${batch.length} (cap ${MAX_PER_RUN}).`);
   if(batch.length){
     console.log(`  oldest recrawled_at in batch: ${batch[0].recrawled_at || batch[0].fetched_at || "?"}`);
     console.log(`  newest recrawled_at in batch: ${batch[batch.length-1].recrawled_at || "?"}`);
