@@ -1,8 +1,8 @@
-﻿// ===== RULES (21 families, specificity-ordered, first-match-wins) =====
+// ===== RULES (21 families, specificity-ordered, first-match-wins) =====
 // Edits applied: payroll->HR, treasury->FINANCE_ACCT, internal audit->RISK_COMPLIANCE,
 // PERSONAL_CARE family added, WSH->RISK_COMPLIANCE.
 const RULES = [
-  // ===== C-SUITE OVERRIDE (highest priority â€” a CFO is a CFO even at an F&B group) =====
+  // ===== C-SUITE OVERRIDE (highest priority — a CFO is a CFO even at an F&B group) =====
   ["chief finance officer", "GENERAL_MGMT", "high"],
   ["chief financial officer", "GENERAL_MGMT", "high"],
   ["chief executive officer", "GENERAL_MGMT", "high"],
@@ -16,7 +16,7 @@ const RULES = [
   ["commissioning manager", "CONSTRUCTION", "high"],
   ["t&c engineer", "CONSTRUCTION", "high"],
 
-  // ===== FIX RULES (highest priority â€” catch known leaks first) =====
+  // ===== FIX RULES (highest priority — catch known leaks first) =====
   // FIX 1: "sales [profession]" = a SALES role, not the profession.
   ["sales interior", "SALES_BD", "high"],
   ["interior design sales", "SALES_BD", "high"],
@@ -25,7 +25,7 @@ const RULES = [
   ["design sales", "SALES_BD", "high"],
   ["sales architect", "SALES_BD", "high"],
   ["technical sales", "SALES_BD", "high"],
-  // FIX 2: Coordinators are NOT general management â€” classify by title.
+  // FIX 2: Coordinators are NOT general management — classify by title.
   ["site coordinator", "CONSTRUCTION", "high"],
   ["project coordinator", "ADMIN", "medium"],
   ["sales coordinator", "SALES_BD", "high"],
@@ -81,7 +81,7 @@ const RULES = [
   ["human resource","HR","high"],["talent acquisition","HR","high"],["recruitment consultant","HR","high"],["recruiter","HR","high"],
   ["hr business partner","HR","high"],["hr executive","HR","high"],["hr manager","HR","high"],["hr officer","HR","high"],["hr assistant","HR","high"],
   ["compensation","HR","high"],["total rewards","HR","high"],["rewards manager","HR","high"],["rewards specialist","HR","high"],["rewards analyst","HR","high"],["rewards partner","HR","high"],["remuneration","HR","medium"],["learning and development","HR","high"],
-  ["organisational development","HR","high"],["people partner","HR","high"],["payroll","HR","high"],["hr ","HR","medium"],
+  ["organisational development","HR","high"],["people partner","HR","high"],["payroll","HR","high"],
   // MARKETING
   ["digital marketing","MARKETING_COMMS","high"],["marketing manager","MARKETING_COMMS","high"],["marketing executive","MARKETING_COMMS","high"],
   ["marketing associate","MARKETING_COMMS","high"],["marketing communications","MARKETING_COMMS","high"],["brand manager","MARKETING_COMMS","high"],
@@ -159,7 +159,7 @@ const RULES = [
   ["case worker","PROFESSIONAL_SVCS","high"],["research fellow","PROFESSIONAL_SVCS","high"],["research officer","PROFESSIONAL_SVCS","high"],
   ["research associate","PROFESSIONAL_SVCS","medium"],["research assistant","PROFESSIONAL_SVCS","medium"],["scientist","PROFESSIONAL_SVCS","low"],
   // ===== ROUND 2 ADDITIONS =====
-  // MANUFACTURING (NEW family #22 â€” shop-floor, distinct from degreed engineering)
+  // MANUFACTURING (NEW family #22 — shop-floor, distinct from degreed engineering)
   ["cnc machinist","MANUFACTURING","high"],["cnc","MANUFACTURING","high"],["machinist","MANUFACTURING","high"],
   ["machine operator","MANUFACTURING","high"],["production operator","MANUFACTURING","high"],["production supervisor","MANUFACTURING","high"],
   ["production technician","MANUFACTURING","high"],["welder","MANUFACTURING","high"],["welding","MANUFACTURING","high"],
@@ -224,7 +224,7 @@ function classify(job){
     // (e.g. "commis" must not match "commissioning", "cook" must not match... etc.)
     const WORDBOUND_RISKY = new Set(["commis","cook","chef","bim","seo","aml","kyc","dba","rto","hr","ceo","coo","cfo","cto","it manager"]);
     if (/^[a-z]{1,4}$/.test(pat) || WORDBOUND_RISKY.has(pat)){
-      const re = new RegExp("(^|[^a-z])" + pat + "([^a-z]|$)");
+      const re = new RegExp("(^|[^a-z0-9/])" + pat + "([^a-z0-9/]|$)");
       matched = re.test(t);
     } else {
       matched = t.includes(pat);
@@ -260,7 +260,7 @@ for (const r of results){
 const pct = n => ((n/total)*100).toFixed(1)+"%";
 
 console.log("="*0);
-console.log("CLASSIFICATION REPORT  â€”", total, "jobs");
+console.log("CLASSIFICATION REPORT  —", total, "jobs");
 console.log("=".repeat(60));
 console.log("\nBY FAMILY:");
 for (const [f,c] of Object.entries(byFam).sort((a,b)=>b[1]-a[1])) console.log("  "+f.padEnd(20), String(c).padStart(6), pct(c));
