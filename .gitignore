@@ -13,3 +13,5 @@
 !.github/
 !.github/workflows/
 !.github/workflows/*.yml
+
+!embed-remaining-to-pinecone.mjs

@@ -9,8 +9,11 @@
 //   4. pm-reclassify.mjs      - JD-based PM reclassification (MUST run after classify)
 //   5. migrate.mjs            - push to Supabase
 //   6. compute-benchmarks.mjs - recompute benchmark table
+//   7. embed-remaining-to-pinecone.mjs - embed any jobs missing embeddings -> Pinecone
+//      (OPTIONAL: needs OPENAI_API_KEY + PINECONE_API_KEY in env; a failure here warns
+//      but does not abort, because core data is already updated by this point)
 //
-// Any step exiting non-zero aborts the whole run.
+// Any CORE step exiting non-zero aborts the whole run. Steps marked optional warn and continue.
 
 import { spawnSync } from "node:child_process";
 
@@ -22,6 +25,7 @@ const STEPS = [
   { name: "PM reclassify",                   script: "pm-reclassify.mjs" },
   { name: "Migrate to Supabase",             script: "migrate.mjs" },
   { name: "Compute benchmarks",              script: "compute-benchmarks.mjs" },
+  { name: "Embed new jobs to Pinecone",      script: "embed-remaining-to-pinecone.mjs", optional: true },
 ];
 
 const t0 = Date.now();
@@ -29,17 +33,26 @@ const stamp = () => new Date().toISOString();
 console.log(`\n===== PIPELINE START ${stamp()} =====\n`);
 
 for (let i = 0; i < STEPS.length; i++) {
-  const { name, script } = STEPS[i];
+  const { name, script, optional } = STEPS[i];
   const stepStart = Date.now();
   console.log(`\n----- [${i+1}/${STEPS.length}] ${name} (${script}) -----`);
 
   const result = spawnSync("node", [script], { stdio: "inherit" });
 
   if (result.error) {
+    if (optional) {
+      console.warn(`\n*** WARN: could not launch optional step ${script}: ${result.error.message}. Continuing.`);
+      continue;
+    }
     console.error(`\n*** ABORT: failed to launch ${script}: ${result.error.message}`);
     process.exit(1);
   }
   if (result.status !== 0) {
+    if (optional) {
+      console.warn(`\n*** WARN: optional step "${name}" failed (exit ${result.status}). Core data is already updated.`);
+      console.warn(`*** Sweep manually with: node ${script}`);
+      continue;
+    }
     console.error(`\n*** ABORT at step ${i+1} (${name}): ${script} exited with code ${result.status}.`);
     console.error(`*** Pipeline stopped. Data NOT fully updated.`);
     process.exit(result.status || 1);

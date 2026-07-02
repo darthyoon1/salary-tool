@@ -1,5 +1,6 @@
 {
   "dependencies": {
+    "@pinecone-database/pinecone": "^8.0.0",
     "@supabase/supabase-js": "^2.108.2",
     "dotenv": "^17.4.2"
   }
