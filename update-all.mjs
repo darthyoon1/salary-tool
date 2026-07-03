@@ -26,6 +26,7 @@ const STEPS = [
   { name: "Migrate to Supabase",             script: "migrate.mjs" },
   { name: "Compute benchmarks",              script: "compute-benchmarks.mjs" },
   { name: "Embed new jobs to Pinecone",      script: "embed-remaining-to-pinecone.mjs", optional: true },
+  { name: "Prune expired vectors (Pinecone)", script: "prune-pinecone.mjs", optional: true },
 ];
 
 const t0 = Date.now();

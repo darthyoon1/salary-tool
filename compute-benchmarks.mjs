@@ -14,28 +14,43 @@ const supabase = createClient(url, key, { auth: { persistSession: false } });
 const MIN_N = 30;
 const TIERS = ["ENTRY","MID","SENIOR","LEAD"];
 
-// --- 1. Read ALL jobs from Supabase (paginate; Supabase caps at 1000/query) ---
+// --- 1. Read ACTIVE jobs from Supabase (keyset pagination + retries; offset paging on a
+//        bloated table was timing out, and one timeout used to kill the whole step) ---
 console.log("Reading jobs from Supabase...");
-let all = [], from = 0, page = 1000;
-while (true) {
-  const { data, error } = await supabase
+let all = [], cursor = "", page = 1000;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function readPage(after, attempt = 1) {
+  let q = supabase
     .from("jobs")
     .select("family, seniority_tier, salary_min, salary_max, salary_midpoint, passes_filter, status, uuid")
-    .order("uuid", { ascending: true })   // STABLE ordering: without this, paginated .range() can skip/dup rows
-    .range(from, from + page - 1);
-  if (error) { console.error("Read error:", error.message); process.exit(1); }
+    .eq("status", "active")
+    .order("uuid", { ascending: true })
+    .limit(page);
+  if (after) q = q.gt("uuid", after);
+  const { data, error } = await q;
+  if (error) {
+    if (attempt > 8) { console.error("Read error (giving up):", error.message); process.exit(1); }
+    const wait = Math.min(30000, 2000 * attempt);
+    console.log(`\n  read error (${error.message}); waiting ${wait / 1000}s then retry (attempt ${attempt})...`);
+    await sleep(wait);
+    return readPage(after, attempt + 1);
+  }
+  return data || [];
+}
+while (true) {
+  const data = await readPage(cursor);
+  if (data.length === 0) break;
   all = all.concat(data);
+  cursor = all[all.length - 1].uuid;
   process.stdout.write(`\r  read ${all.length}`);
   if (data.length < page) break;
-  from += page;
 }
-console.log(`\n  total read: ${all.length}`);
+console.log(`\n  total active read: ${all.length}`);
 
 // --- 2. keep only ACTIVE filtered jobs, group by family and family×tier ---
 const kept = all.filter(j => j.passes_filter && j.salary_midpoint != null && j.status === "active");
 console.log(`  kept after filter (active only): ${kept.length}`);
-const expiredSkipped = all.filter(j => j.passes_filter && j.salary_midpoint != null && j.status !== "active").length;
-console.log(`  (excluded ${expiredSkipped} expired/inactive jobs)`);
+console.log(`  (expired rows are excluded at source by the query now)`);
 
 // linear interpolation to MATCH SQL percentile_cont (so pre-computed table == live RPC).
 // Previously nearest-rank, which disagreed with the RPC and caused inconsistent medians.
