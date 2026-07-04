@@ -1,8 +1,11 @@
 // rebuild-jobs-json.mjs — Reconstruct jobs.json FROM Supabase (the source of truth in the cloud cron).
-// Runs as step 0 of the cron pipeline. Paginated read of all jobs, reshaped to the EXACT jobs.json
-// field layout the downstream pipeline (fetch-new, refresh-stale, classify, migrate) expects.
+// Runs as step 1 of the cron pipeline. Reads ALL jobs (active AND expired), reshaped to the EXACT
+// jobs.json field layout the downstream pipeline (fetch-new, refresh-stale, classify, migrate) expects.
 // KEY mapping: Supabase 'mcf_seniority' -> jobs.json 'seniority'. Carries recrawled_at for rotation.
-
+//
+// PAGINATION: keyset (uuid > cursor), NOT offset (.range). Offset paging re-walks all prior rows on
+// every page, so on a bloated Nano-tier table the deep pages crossed the statement timeout and killed
+// the whole cron. Keyset is cheap at any depth. Retries added so a transient timeout no longer aborts.
 import { writeFileSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
 import "dotenv/config";
@@ -11,22 +14,40 @@ const url = process.env.SUPABASE_URL;
 const key = process.env.SUPABASE_SECRET_KEY;
 if (!url || !key) { console.error("Missing SUPABASE_URL or SUPABASE_SECRET_KEY in .env"); process.exit(1); }
 const supabase = createClient(url, key, { auth: { persistSession: false } });
-
 const OUTPUT = "jobs.json";
+const page = 1000;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+const COLS = "uuid,title,company_name,company_uen,ssic_code,ssoc_code,salary_min,salary_max,salary_type,mcf_seniority,min_years_exp,employment_types,mcf_categories,salary_hidden,name_hidden,posting_date,expiry_date,description,job_url,deleted_at,status,fetched_at,recrawled_at";
+
+// read ONE page after the given uuid cursor, with retry (transient Nano-tier timeouts no longer fatal)
+async function readPage(after, attempt = 1) {
+  let q = supabase
+    .from("jobs")
+    .select(COLS)
+    .order("uuid", { ascending: true })   // STABLE keyset ordering
+    .limit(page);
+  if (after) q = q.gt("uuid", after);
+  const { data, error } = await q;
+  if (error) {
+    if (attempt > 8) { console.error("Read error (giving up):", error.message); process.exit(1); }
+    const wait = Math.min(30000, 2000 * attempt);
+    console.log(`\n  read error (${error.message}); waiting ${wait / 1000}s then retry (attempt ${attempt})...`);
+    await sleep(wait);
+    return readPage(after, attempt + 1);
+  }
+  return data || [];
+}
 
 console.log("Rebuilding jobs.json from Supabase...");
-let all = [], from = 0, page = 1000;
+let all = [], cursor = "";
 while (true) {
-  const { data, error } = await supabase
-    .from("jobs")
-    .select("uuid,title,company_name,company_uen,ssic_code,ssoc_code,salary_min,salary_max,salary_type,mcf_seniority,min_years_exp,employment_types,mcf_categories,salary_hidden,name_hidden,posting_date,expiry_date,description,job_url,deleted_at,status,fetched_at,recrawled_at")
-    .order("uuid", { ascending: true })          // STABLE pagination (avoid the row-skip bug)
-    .range(from, from + page - 1);
-  if (error) { console.error("Read error:", error.message); process.exit(1); }
+  const data = await readPage(cursor);
+  if (data.length === 0) break;
   all = all.concat(data);
+  cursor = all[all.length - 1].uuid;   // next page starts after the last uuid seen
   process.stdout.write(`\r  read ${all.length}`);
   if (data.length < page) break;
-  from += page;
 }
 console.log(`\n  total read: ${all.length}`);
 
