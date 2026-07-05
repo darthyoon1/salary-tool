@@ -1,16 +1,20 @@
-// prune-pinecone.mjs (v2) - remove vectors of EXPIRED jobs from Pinecone, so JD matching
+// prune-pinecone.mjs (v3) - remove vectors of EXPIRED jobs from Pinecone, so JD matching
 // only ever searches live listings (and the index stops growing forever).
 // Finds rows with status != 'active' AND in_pinecone = true, deletes those ids from
 // Pinecone in batches, then flips their flag to false. The flagged set shrinks as it
 // works, so it is resumable: re-run until it reports "pruned 0".
 //
-// v2 fixes, after the 5 Jul run left 1,623 dead vectors behind:
-//   1. fetch treats null data as a FAILURE (v1 treated it as "no rows left")
-//   2. DONE requires TWO consecutive verified-empty fetches, not one empty response
-//   3. retry exhaustion exits 1 (red run) instead of risking a false green
-//   4. Pinecone deletes get retries
-//   5. self-audit at the end: prints Pinecone count vs Supabase actives + 1
-// Pair with the partial index idx_jobs_prune, or every fetch seq-scans the table.
+// v3 fixes (on top of v2's honest completion + red-on-exhaustion):
+//   1. INVARIANT TARGET CORRECTED: the embed population is ALL active jobs,
+//      not actives with passes_filter = true. Evidence: 4 Jul held at
+//      72,749 all-actives + 1 while the filtered count was 71,007; 5 Jul
+//      held at 67,837 all-actives + 1 while the filtered count was 66,214.
+//      Comparing Pinecone to the filtered count produces a permanent false
+//      MISMATCH of ~1,600.
+//   2. The invariant count query gets retries and is backed by the partial
+//      index idx_jobs_active (exact counts seq-scanned and hit the 8s
+//      statement timeout without it).
+// Pair with BOTH partial indexes: idx_jobs_prune and idx_jobs_active.
 //
 //   cd C:\Users\yoonz\salary-tool
 //   node prune-pinecone.mjs
@@ -33,7 +37,7 @@ const BATCH = 500;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // fetch a batch of expired-but-still-in-Pinecone rows, with retry.
-// v2: null data (no error) counts as a failure. It is NOT proof of zero rows.
+// null data (no error) counts as a failure. It is NOT proof of zero rows.
 async function fetchBatch(attempt = 1) {
   const { data, error } = await supabase
     .from("jobs")
@@ -52,8 +56,7 @@ async function fetchBatch(attempt = 1) {
   return data;
 }
 
-// Pinecone v8: deleteMany takes an options object { ids: [...] }.
-// v2: retried, since a thrown delete used to kill the run mid-batch.
+// Pinecone v8: deleteMany takes an options object { ids: [...] }. Retried.
 async function deleteFromPinecone(ids, attempt = 1) {
   try {
     await index.deleteMany({ ids });
@@ -65,22 +68,34 @@ async function deleteFromPinecone(ids, attempt = 1) {
   }
 }
 
-// Nightly self-audit: Pinecone total vs Supabase actives + 1 dummy.
+// Nightly self-audit: Pinecone total vs ALL Supabase actives + 1 dummy.
+// (All actives, NOT passes_filter = true: the embed step covers every live
+// listing, including ones that fail the benchmark quality filter.)
 // Advisory only: Pinecone stats can lag a few minutes after big deletes.
+async function countAllActives(attempt = 1) {
+  const { count, error } = await supabase
+    .from("jobs")
+    .select("uuid", { count: "exact" })
+    .eq("status", "active")
+    .limit(1);
+  if (error || count == null) {
+    const msg = error ? error.message : "no count returned";
+    if (attempt >= 4) throw new Error(msg);
+    console.log(`  count err (${msg}); retry ${attempt}...`);
+    await sleep(3000 * attempt);
+    return countAllActives(attempt + 1);
+  }
+  return count;
+}
+
 async function invariantCheck() {
   try {
-    const { count, error } = await supabase
-      .from("jobs")
-      .select("uuid", { count: "exact" })
-      .eq("status", "active")
-      .eq("passes_filter", true)
-      .limit(1);
-    if (error || count == null) throw new Error(error ? error.message : "no count returned");
-    const target = count + 1;
+    const actives = await countAllActives();
+    const target = actives + 1;
     const stats = await index.describeIndexStats();
-    const pineCount = stats.totalRecordCount ?? stats.totalVectorCount;
-    console.log(`INVARIANT: Pinecone ${Number(pineCount).toLocaleString()} vs target ${target.toLocaleString()} (actives + 1 dummy)`);
-    if (Number(pineCount) === target) {
+    const pineCount = Number(stats.totalRecordCount ?? stats.totalVectorCount);
+    console.log(`INVARIANT: Pinecone ${pineCount.toLocaleString()} vs target ${target.toLocaleString()} (all actives + 1 dummy)`);
+    if (pineCount === target) {
       console.log("INVARIANT PASS.");
     } else {
       console.log("INVARIANT MISMATCH. Pinecone stats can lag a few minutes after big deletes; re-check the dashboard later. If the mismatch persists, investigate before trusting JD matches.");
@@ -101,7 +116,7 @@ try {
     const rows = await fetchBatch();
 
     if (rows.length === 0) {
-      // v2: one empty response is not proof. Verify with a second,
+      // One empty response is not proof. Verify with a second,
       // independent successful fetch before declaring done.
       emptyStreak += 1;
       if (emptyStreak >= 2) break;
