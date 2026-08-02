@@ -12,6 +12,10 @@
 //   7. embed-remaining-to-pinecone.mjs - embed any jobs missing embeddings -> Pinecone
 //      (OPTIONAL: needs OPENAI_API_KEY + PINECONE_API_KEY in env; a failure here warns
 //      but does not abort, because core data is already updated by this point)
+//   8. prune-pinecone.mjs     - remove expired jobs' vectors from Pinecone (OPTIONAL)
+//   9. trim-expired.mjs       - delete expired jobs already pruned from Pinecone, from Supabase
+//      (OPTIONAL: keeps the jobs table from growing without bound. Safe filter means it only
+//      ever deletes dead rows whose vectors are already gone. Runs LAST, after prune.)
 //
 // Any CORE step exiting non-zero aborts the whole run. Steps marked optional warn and continue.
 
@@ -27,6 +31,7 @@ const STEPS = [
   { name: "Compute benchmarks",              script: "compute-benchmarks.mjs" },
   { name: "Embed new jobs to Pinecone",      script: "embed-remaining-to-pinecone.mjs", optional: true },
   { name: "Prune expired vectors (Pinecone)", script: "prune-pinecone.mjs", optional: true },
+  { name: "Trim expired rows (Supabase)",    script: "trim-expired.mjs", optional: true },
 ];
 
 const t0 = Date.now();
