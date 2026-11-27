@@ -1,4 +1,4 @@
-// update-all.mjs — ORCHESTRATOR for the cloud cron. Runs the full refresh pipeline in order,
+// update-all.mjs: ORCHESTRATOR for the cloud cron. Runs the full refresh pipeline in order,
 // STOPS on any failure (so broken data never reaches Supabase). Shells out to each script via node.
 //
 // PIPELINE (cloud, Supabase-as-state):
@@ -18,6 +18,11 @@
 //      ever deletes dead rows whose vectors are already gone. Runs LAST, after prune.)
 //
 // Any CORE step exiting non-zero aborts the whole run. Steps marked optional warn and continue.
+//
+// TIME BUDGET: GitHub stops the job at 360 min and throws away everything not yet in Supabase.
+// So this file stamps the pipeline start time (PIPELINE_STARTED_AT) and the slow steps stop by:
+//   fetch-new: discovery 120 min, detail fetching 240 min | refresh-stale (slow path): 270 min
+//   trim-expired: 345 min. That leaves time for classify, migrate, benchmarks and Pinecone.
 
 import { spawnSync } from "node:child_process";
 
@@ -35,6 +40,7 @@ const STEPS = [
 ];
 
 const t0 = Date.now();
+process.env.PIPELINE_STARTED_AT = String(t0);   // shared clock for every step's time budget
 const stamp = () => new Date().toISOString();
 console.log(`\n===== PIPELINE START ${stamp()} =====\n`);
 
