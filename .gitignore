@@ -17,3 +17,5 @@
 !embed-remaining-to-pinecone.mjs
 
 !prune-pinecone.mjs
+
+!trim-expired.mjs
