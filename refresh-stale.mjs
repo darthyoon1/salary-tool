@@ -1,17 +1,28 @@
-// refresh-stale.mjs — ROTATING expiry re-check. Re-fetches ~1/7 of ACTIVE jobs per run,
-// oldest-checked-first (by recrawled_at), so every active job is re-verified ~weekly.
-// Catches EARLY deletions (jobs pulled before their expiry_date - confirmed common).
-// Updates deleted_at/status/recrawled_at in jobs.json. Designed for unattended (cron) runs.
+// refresh-stale.mjs (v2): keep each job's active/expired status up to date.
+//
+// FAST PATH (normal): fetch-new.mjs walks MCF's full listing every night and saves every live
+//   job id to live-uuids.json. If that list is complete and from tonight:
+//     - a job on the list is live: status "active" (and re-activated if we had it as expired)
+//     - an "active" job NOT on the list has been taken down: status "expired"
+//   No per-job calls to MCF, so this takes seconds instead of hours. Early deletions are caught
+//   too, because a pulled job drops off the listing.
+//
+// SLOW PATH (fallback): if the list is missing, incomplete, old, or suspiciously small, fall back
+//   to v1's method: re-check the oldest-checked active jobs one by one (max 14,000), now with a
+//   TIME BUDGET so it stops cleanly instead of running into GitHub's 6-hour limit.
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 
 const FILE = "jobs.json";
-const MAX_PER_RUN = 14000;      // FIXED cap: re-check at most this many oldest-checked active jobs per run.
-                                // Keeps runtime ~constant (~95 min) regardless of DB growth, so we never
-                                // hit the cloud 360-min limit. As the active set grows past 8000, rotation
-                                // simply slows (each job re-checked less often) - graceful, not a cliff.
+const LIVE_FILE = "live-uuids.json";
+const MAX_PER_RUN = 14000;          // slow path: max jobs re-checked per run
 const DETAIL_DELAY_MS = 600;
 const MAX_RATELIMIT_WAITS = 8;
+const REFRESH_DEADLINE_MIN = 270;   // slow path stops by this many minutes after pipeline start
+const LIVE_MAX_AGE_HOURS = 12;      // live list must have been written within this many hours
+const LIVE_MIN_SIZE = 10000;        // safety floor: a smaller "complete" list is treated as broken
+                                    // (MCF lists far more than this; a tiny list would wrongly
+                                    // expire almost everything)
 
 const HEADERS = {
   "accept":"*/*","accept-language":"en-GB,en;q=0.9","content-type":"application/json",
@@ -23,6 +34,9 @@ const BASE = "https://api.mycareersfuture.gov.sg";
 const RATE_LIMIT_CODES = new Set([403,418,429]);
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 const timeNow = () => new Date().toLocaleTimeString();
+
+const PIPELINE_START = Number(process.env.PIPELINE_STARTED_AT) || Date.now();
+const refreshDeadline = PIPELINE_START + REFRESH_DEADLINE_MIN*60*1000;
 
 async function fetchWithRetry(url, options, label){
   let rateWaits=0, otherRetries=0;
@@ -49,46 +63,71 @@ async function fetchWithRetry(url, options, label){
   }
 }
 
-// re-fetch one job; return updated fields (or mark gone if 404/410)
 async function recheck(uuid){
   const res = await fetchWithRetry(`${BASE}/v2/jobs/${uuid}?updateApplicationCount=true`, { method:"GET", headers:HEADERS }, `job ${uuid}`);
   if(res.status===404 || res.status===410){
-    // job removed entirely from MCF -> expired
     return { deleted_at: new Date().toISOString(), status: "expired", recrawled_at: new Date().toISOString(), gone:true };
   }
   const d = await res.json();
   const meta = d.metadata ?? {};
   return {
     deleted_at: meta.deletedAt ? String(meta.deletedAt) : null,
-    status: meta.deletedAt ? "expired" : "active",       // ground truth: deletedAt set = not active
+    status: meta.deletedAt ? "expired" : "active",
     recrawled_at: new Date().toISOString(),
     gone:false,
   };
 }
 
-async function main(){
-  if(!existsSync(FILE)){ console.error("No jobs.json"); process.exit(1); }
-  const jobs = JSON.parse(readFileSync(FILE,"utf8"));
+// returns { ok, reason, set }
+function loadLiveList(){
+  if(!existsSync(LIVE_FILE)) return { ok:false, reason:"no live list file" };
+  let live;
+  try { live = JSON.parse(readFileSync(LIVE_FILE,"utf8")); }
+  catch(e){ return { ok:false, reason:"live list unreadable: "+e.message }; }
+  if(!live.complete) return { ok:false, reason:"live list incomplete ("+(live.note||"no detail")+")" };
+  const ageH = (Date.now() - Date.parse(live.written_at)) / 3600000;
+  if(!(ageH >= 0 && ageH <= LIVE_MAX_AGE_HOURS)) return { ok:false, reason:`live list is ${isNaN(ageH)?"undated":ageH.toFixed(1)+"h old"}` };
+  const set = new Set(live.uuids || []);
+  if(set.size < LIVE_MIN_SIZE) return { ok:false, reason:`live list has only ${set.size} jobs (safety floor ${LIVE_MIN_SIZE})` };
+  return { ok:true, set };
+}
+
+function fastPath(jobs, live){
+  const now = new Date().toISOString();
+  let confirmed=0, nowExpired=0, reactivated=0, alreadyExpired=0;
+  for(const j of jobs){
+    if(live.has(j.uuid)){
+      if(j.status !== "active"){ j.status = "active"; j.deleted_at = null; reactivated++; }
+      j.recrawled_at = now;
+      confirmed++;
+    } else if(j.status === "active"){
+      j.status = "expired";
+      j.deleted_at = now;          // when we first saw it missing from the listing
+      j.recrawled_at = now;
+      nowExpired++;
+    } else {
+      alreadyExpired++;
+    }
+  }
+  writeFileSync(FILE, JSON.stringify(jobs,null,2),"utf8");
+  console.log(`[${timeNow()}] FAST PATH done (live list of ${live.size} jobs):`);
+  console.log(`  confirmed live: ${confirmed}`);
+  console.log(`  newly expired (no longer listed on MCF): ${nowExpired}`);
+  console.log(`  re-activated (listed again): ${reactivated}`);
+  console.log(`  already expired, unchanged: ${alreadyExpired}`);
+}
+
+async function slowPath(jobs){
   const byUuid = {};
   for(const j of jobs) byUuid[j.uuid] = j;
-
-  // candidates: currently-active jobs, sorted oldest-checked-first
   const active = jobs.filter(j => j.status === "active");
-  active.sort((a,b) => {
-    const ta = a.recrawled_at || a.fetched_at || "";
-    const tb = b.recrawled_at || b.fetched_at || "";
-    return ta.localeCompare(tb);   // oldest timestamp first
-  });
-  const batchSize = Math.min(active.length, MAX_PER_RUN);   // FIXED cap (or all active if fewer)
-  const batch = active.slice(0, batchSize);
-  console.log(`[${timeNow()}] Active jobs: ${active.length}. Re-checking oldest ${batch.length} (cap ${MAX_PER_RUN}).`);
-  if(batch.length){
-    console.log(`  oldest recrawled_at in batch: ${batch[0].recrawled_at || batch[0].fetched_at || "?"}`);
-    console.log(`  newest recrawled_at in batch: ${batch[batch.length-1].recrawled_at || "?"}`);
-  }
+  active.sort((a,b) => (a.recrawled_at || a.fetched_at || "").localeCompare(b.recrawled_at || b.fetched_at || ""));
+  const batch = active.slice(0, Math.min(active.length, MAX_PER_RUN));
+  console.log(`[${timeNow()}] SLOW PATH: ${active.length} active. Re-checking oldest ${batch.length} (cap ${MAX_PER_RUN}), stopping within ${((refreshDeadline-Date.now())/60000).toFixed(0)} min.`);
 
-  let nowExpired=0, stillActive=0, gone=0, errors=0;
+  let nowExpired=0, stillActive=0, gone=0, errors=0, done=0, stopped=false;
   for(let i=0;i<batch.length;i++){
+    if(Date.now() > refreshDeadline){ stopped = true; break; }
     const j = batch[i];
     try {
       const upd = await recheck(j.uuid);
@@ -101,6 +140,7 @@ async function main(){
       errors++;
       console.log(`  err ${j.uuid}: ${e.message}`);
     }
+    done++;
     await sleep(DETAIL_DELAY_MS);
     if((i+1) % 50 === 0){
       writeFileSync(FILE, JSON.stringify(Object.values(byUuid),null,2),"utf8");
@@ -108,11 +148,20 @@ async function main(){
     }
   }
   writeFileSync(FILE, JSON.stringify(Object.values(byUuid),null,2),"utf8");
-  console.log(`\n[${timeNow()}] DONE. Re-checked ${batch.length}:`);
-  console.log(`  newly expired (were active, now gone/deleted): ${nowExpired}`);
-  console.log(`  still active: ${stillActive}`);
-  console.log(`  removed from MCF (404/410): ${gone}`);
-  console.log(`  errors: ${errors}`);
+  console.log(`\n[${timeNow()}] SLOW PATH done. Re-checked ${done} of ${batch.length}:`);
+  console.log(`  newly expired: ${nowExpired} | still active: ${stillActive} | removed from MCF (404/410): ${gone} | errors: ${errors}`);
+  if(stopped) console.log(`TIME BUDGET REACHED: the rest will be re-checked on the next run.`);
+}
+
+async function main(){
+  if(!existsSync(FILE)){ console.error("No jobs.json"); process.exit(1); }
+  const jobs = JSON.parse(readFileSync(FILE,"utf8"));
+  const live = loadLiveList();
+  if(live.ok) fastPath(jobs, live.set);
+  else {
+    console.log(`[${timeNow()}] Live list not usable (${live.reason}). Using slow path.`);
+    await slowPath(jobs);
+  }
 }
 
 main().catch(err=>{
