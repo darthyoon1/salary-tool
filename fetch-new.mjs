@@ -148,6 +148,7 @@ async function main(){
   console.log(`Currently have ${knownBefore} jobs.\n`);
 
   // PHASE 1: full walk of every category (newest first), no early stop
+  const discoveryStartedAt = new Date().toISOString();   // the listing reflects MCF from this time
   const live = new Set();          // every job id seen in tonight's listing = live on MCF
   const newPerCat = [];            // genuinely-new ids per category, newest first
   const claimed = new Set();       // so a job listed in two categories is only fetched once
@@ -187,7 +188,7 @@ async function main(){
   }
 
   writeFileSync(LIVE_FILE, JSON.stringify({
-    complete, written_at:new Date().toISOString(),
+    complete, started_at:discoveryStartedAt, written_at:new Date().toISOString(),
     note: complete ? "full listing walked" : problems.join(" | "),
     uuids:[...live],
   }),"utf8");

@@ -6,6 +6,9 @@
 //     - an "active" job NOT on the list has been taken down: status "expired"
 //   No per-job calls to MCF, so this takes seconds instead of hours. Early deletions are caught
 //   too, because a pulled job drops off the listing.
+//   EXCEPTION (v2.1): if MCF's own job page, fetched AFTER the listing was taken, says the job is
+//   closed (deletedAt set), it stays closed. That fresher signal wins, as in the original pipeline.
+//   The log prints how many, plus 5 examples with links, so the reason can be checked by hand.
 //
 // SLOW PATH (fallback): if the list is missing, incomplete, old, or suspiciously small, fall back
 //   to v1's method: re-check the oldest-checked active jobs one by one (max 14,000), now with a
@@ -89,15 +92,28 @@ function loadLiveList(){
   if(!(ageH >= 0 && ageH <= LIVE_MAX_AGE_HOURS)) return { ok:false, reason:`live list is ${isNaN(ageH)?"undated":ageH.toFixed(1)+"h old"}` };
   const set = new Set(live.uuids || []);
   if(set.size < LIVE_MIN_SIZE) return { ok:false, reason:`live list has only ${set.size} jobs (safety floor ${LIVE_MIN_SIZE})` };
-  return { ok:true, set };
+  return { ok:true, set, startedAt: live.started_at || live.written_at };
 }
 
-function fastPath(jobs, live){
+function fastPath(jobs, live, listingStartedAt){
   const now = new Date().toISOString();
   let confirmed=0, nowExpired=0, reactivated=0, alreadyExpired=0;
+  let keptClosed=0, closedBeforeListing=0, closedAfterListing=0;
+  const samples=[];
   for(const j of jobs){
     if(live.has(j.uuid)){
-      if(j.status !== "active"){ j.status = "active"; j.deleted_at = null; reactivated++; }
+      if(j.status !== "active"){
+        // was this "closed" status set by a job-page check made AFTER the listing was taken?
+        const checkedAt = Date.parse(j.recrawled_at || j.fetched_at || "");
+        if(listingStartedAt && checkedAt >= Date.parse(listingStartedAt)){   // unknown date counts as older
+          keptClosed++;                                   // fresher MCF signal wins: stays closed
+          if(j.deleted_at && Date.parse(j.deleted_at) < Date.parse(listingStartedAt)) closedBeforeListing++;
+          else closedAfterListing++;
+          if(samples.length < 5) samples.push(j);
+          continue;
+        }
+        j.status = "active"; j.deleted_at = null; reactivated++;
+      }
       j.recrawled_at = now;
       confirmed++;
     } else if(j.status === "active"){
@@ -115,6 +131,15 @@ function fastPath(jobs, live){
   console.log(`  newly expired (no longer listed on MCF): ${nowExpired}`);
   console.log(`  re-activated (listed again): ${reactivated}`);
   console.log(`  already expired, unchanged: ${alreadyExpired}`);
+  console.log(`  listed, but MCF's job page (checked tonight) says closed, kept closed: ${keptClosed}`);
+  if(keptClosed){
+    console.log(`    of these, closing date BEFORE tonight's listing started (${listingStartedAt}): ${closedBeforeListing}`);
+    console.log(`    of these, closing date AFTER the listing started (closed during the run): ${closedAfterListing}`);
+    console.log(`    examples (open the link to see what MCF shows):`);
+    for(const j of samples){
+      console.log(`    - ${j.title || "?"} | posted ${j.posting_date || "?"} | expiry ${j.expiry_date || "?"} | closed ${j.deleted_at || "?"} | ${j.job_url || j.uuid}`);
+    }
+  }
 }
 
 async function slowPath(jobs){
@@ -157,7 +182,7 @@ async function main(){
   if(!existsSync(FILE)){ console.error("No jobs.json"); process.exit(1); }
   const jobs = JSON.parse(readFileSync(FILE,"utf8"));
   const live = loadLiveList();
-  if(live.ok) fastPath(jobs, live.set);
+  if(live.ok) fastPath(jobs, live.set, live.startedAt);
   else {
     console.log(`[${timeNow()}] Live list not usable (${live.reason}). Using slow path.`);
     await slowPath(jobs);
