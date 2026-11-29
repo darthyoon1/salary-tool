@@ -7,7 +7,8 @@
 //   No per-job calls to MCF, so this takes seconds instead of hours. Early deletions are caught
 //   too, because a pulled job drops off the listing.
 //   EXCEPTION (v2.1): if MCF's own job page, fetched AFTER the listing was taken, says the job is
-//   closed (deletedAt set), it stays closed. That fresher signal wins, as in the original pipeline.
+//   closed, it stays closed. That fresher signal wins, as in the original pipeline.
+//   (v2.2: "closed" now means closed at or after the latest posting; see isClosed below.)
 //   The log prints how many, plus 5 examples with links, so the reason can be checked by hand.
 //
 // SLOW PATH (fallback): if the list is missing, incomplete, old, or suspiciously small, fall back
@@ -66,6 +67,19 @@ async function fetchWithRetry(url, options, label){
   }
 }
 
+// MCF keeps an OLD deletedAt when an employer reposts an ad (seen in run #157: 2,784 open ads,
+// all "closed" before their latest posting date, e.g. closed 16 Jul, reposted 28 Nov).
+// So a job counts as closed only if it was closed AT OR AFTER its latest posting.
+// If either date is missing or unreadable, the closed mark is trusted (old behaviour).
+function isClosed(meta){
+  if(!meta.deletedAt) return false;
+  const closed = Date.parse(meta.deletedAt);
+  const posted = Date.parse(meta.newPostingDate);
+  if(isNaN(closed) || isNaN(posted)) return true;
+  return closed >= posted;
+}
+let staleClosedIgnored = 0;   // reposted ads whose old closed mark was ignored
+
 async function recheck(uuid){
   const res = await fetchWithRetry(`${BASE}/v2/jobs/${uuid}?updateApplicationCount=true`, { method:"GET", headers:HEADERS }, `job ${uuid}`);
   if(res.status===404 || res.status===410){
@@ -73,9 +87,10 @@ async function recheck(uuid){
   }
   const d = await res.json();
   const meta = d.metadata ?? {};
+  if(meta.deletedAt && !isClosed(meta)) staleClosedIgnored++;
   return {
-    deleted_at: meta.deletedAt ? String(meta.deletedAt) : null,
-    status: meta.deletedAt ? "expired" : "active",
+    deleted_at: isClosed(meta) ? String(meta.deletedAt) : null,
+    status: isClosed(meta) ? "expired" : "active",
     recrawled_at: new Date().toISOString(),
     gone:false,
   };
@@ -175,6 +190,7 @@ async function slowPath(jobs){
   writeFileSync(FILE, JSON.stringify(Object.values(byUuid),null,2),"utf8");
   console.log(`\n[${timeNow()}] SLOW PATH done. Re-checked ${done} of ${batch.length}:`);
   console.log(`  newly expired: ${nowExpired} | still active: ${stillActive} | removed from MCF (404/410): ${gone} | errors: ${errors}`);
+  console.log(`  reposted ads counted as open (old closed date ignored): ${staleClosedIgnored}`);
   if(stopped) console.log(`TIME BUDGET REACHED: the rest will be re-checked on the next run.`);
 }
 

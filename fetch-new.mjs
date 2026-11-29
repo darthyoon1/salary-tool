@@ -93,6 +93,19 @@ async function searchPage(category, page){
   return res.json();
 }
 
+// MCF keeps an OLD deletedAt when an employer reposts an ad (seen in run #157: 2,784 open ads,
+// all "closed" before their latest posting date, e.g. closed 16 Jul, reposted 28 Nov).
+// So a job counts as closed only if it was closed AT OR AFTER its latest posting.
+// If either date is missing or unreadable, the closed mark is trusted (old behaviour).
+function isClosed(meta){
+  if(!meta.deletedAt) return false;
+  const closed = Date.parse(meta.deletedAt);
+  const posted = Date.parse(meta.newPostingDate);
+  if(isNaN(closed) || isNaN(posted)) return true;
+  return closed >= posted;
+}
+let staleClosedIgnored = 0;   // reposted ads whose old closed mark was ignored
+
 // EXACT shape match to existing jobs.json records (unchanged from v1).
 async function getJobDetail(uuid){
   const url = `${BASE}/v2/jobs/${uuid}?updateApplicationCount=true`;
@@ -100,6 +113,7 @@ async function getJobDetail(uuid){
   const d = await res.json();
   const company = d.postedCompany ?? d.hiringCompany ?? {};
   const meta = d.metadata ?? {};
+  if(meta.deletedAt && !isClosed(meta)) staleClosedIgnored++;
   const salary = d.salary ?? {};
   return {
     uuid: d.uuid,
@@ -122,8 +136,8 @@ async function getJobDetail(uuid){
     fetched_at: new Date().toISOString(),
     description: d.description ?? null,
     job_url: meta.jobDetailsUrl ?? null,
-    deleted_at: meta.deletedAt ? String(meta.deletedAt) : null,
-    status: meta.deletedAt ? "expired" : "active",
+    deleted_at: isClosed(meta) ? String(meta.deletedAt) : null,
+    status: isClosed(meta) ? "expired" : "active",
     recrawled_at: new Date().toISOString(),
   };
 }
@@ -214,6 +228,7 @@ async function main(){
   writeFileSync(OUTPUT_FILE, JSON.stringify(Object.values(byUuid),null,2),"utf8");
   const knownAfter = Object.keys(byUuid).length;
   console.log(`\n[${timeNow()}] DONE. Jobs: ${knownBefore} -> ${knownAfter} (+${fetched} fetched, ${skipped} skipped).`);
+  console.log(`Reposted ads counted as open (old closed date before latest posting, ignored): ${staleClosedIgnored}`);
   if(stoppedAt !== null){
     console.log(`TIME BUDGET REACHED: stopped with ${toFetch.length - stoppedAt} new jobs still to fetch. They will be picked up on the next run.`);
   }
