@@ -19,3 +19,5 @@
 !prune-pinecone.mjs
 
 !trim-expired.mjs
+
+!ad-key.mjs
